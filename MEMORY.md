@@ -3,6 +3,7 @@ Memoria del proyecto entre sesiones. Máximo ~50 líneas: resume o elimina lo qu
 aporte.
 
 ## Estado actual
+- `README.md` creado para portafolio: uso, funcionalidades, tecnologías, almacenamiento local y pruebas.
 - Spec 002 objetivo semanal: T01–T09 completadas; T10 sigue pendiente de lector de pantalla real y cambio manual de zona horaria. `node --test`: 55/55; `node --check app.js` correcto. Evidencia Chrome aislado `file://`: reloj simulado a 2026-12-23 mantuvo periodo/meta coherentes; fallo de setItem mantuvo borrador y almacenamiento intactos, con error visible; además semanas/metas, progreso >100%, barra acotada, entrada inválida y regresiones visibles; móvil 375px sin overflow, offline/consola limpia. No declarar accesibilidad completa ni cerrar T10: no hay lector real controlable y no se pudo emular cambio de TZ.
 - Registro de sesiones (fecha, tema, minutos), racha actual, mejor racha histórica y lista
 de sesiones. Ambas rachas se actualizan al guardar y al cambiar de día con la página abierta.
