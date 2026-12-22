@@ -8,9 +8,217 @@ const clave = "diario-de-estudio-sesiones";
 const script = readFileSync(resolve(__dirname, "../app.js"), "utf8");
 const html = readFileSync(resolve(__dirname, "../index.html"), "utf8");
 const sesion = (fecha, minutos = 25, tema = "Repaso") => ({ fecha, minutos, tema });
+const { leerMetas, guardarMeta, eliminarMeta, CLAVE_METAS } = require("../app.js");
+
+test("mapa ligero: días sin cifras visibles conservan fecha y estado accesibles", () => {
+  const estilos = readFileSync(resolve(__dirname, "../styles.css"), "utf8");
+  const entorno = crearEntorno({ texto: JSON.stringify([
+    sesion("2026-10-20", 30), sesion("2026-10-21", 90)
+  ]) });
+  const hoy = entorno.dia("2026-10-20");
+  const futuro = entorno.dia("2026-10-21");
+  assert.equal(hoy.textContent, "");
+  assert.match(hoy.getAttribute("aria-label"), /20 de octubre de 2026.*30 minutos/);
+  assert.equal(futuro.textContent, "");
+  assert.match(futuro.getAttribute("aria-label"), /21 de octubre de 2026.*Día futuro/);
+  assert.match(estilos, /\.mapa-muestra\s*\{[^}]*background:\s*var\(--marca-color(?:,\s*#[0-9a-f]+)?\)/i);
+  for (let nivel = 0; nivel <= 4; nivel += 1) {
+    assert.match(estilos, new RegExp(`\\.mapa \\.nivel-${nivel} \\{[^}]*--marca-color:`));
+  }
+  assert.match(estilos, /\.mapa-marco\s*\{[^}]*margin:\s*16px auto 0/);
+  assert.match(estilos, /\.mapa \.mapa-dia\s*\{[^}]*min-width:\s*44px/);
+  assert.match(estilos, /\.mapa \.nivel-0::before\s*\{[^}]*border:\s*1px solid/);
+});
+
+test("T05: metas se leen y escriben en clave independiente y sobreviven a recarga", () => {
+  const almacen = new Map([[clave, '[{"fecha":"2026-10-20","tema":"Repaso","minutos":25}]']]);
+  const storage = { getItem: llave => almacen.get(llave) ?? null, setItem: (llave, valor) => almacen.set(llave, valor) };
+  const inicial = leerMetas(storage);
+  assert.deepEqual(inicial.metas, {});
+  const creada = guardarMeta(storage, inicial, "2026-10-19", "45");
+  assert.equal(creada.estado.metas["2026-10-19"], 45);
+  assert.equal(leerMetas(storage).metas["2026-10-19"], 45);
+  assert.equal(almacen.has(clave), true);
+  assert.equal(almacen.has(CLAVE_METAS), true);
+});
+
+test("T05: operaciones rechazan entradas y lecturas inválidas, preservan borrador y estado ante fallos", () => {
+  const datos = new Map();
+  let falla = false;
+  const storage = { getItem: k => datos.get(k) ?? null, setItem: (k, v) => { if (falla) throw Error("sin espacio"); datos.set(k, v); } };
+  let estado = leerMetas(storage);
+  falla = true;
+  const fallidaAlCrear = guardarMeta(storage, estado, "2026-10-19", "35");
+  assert.equal(fallidaAlCrear.ok, false);
+  assert.equal(fallidaAlCrear.borrador, "35");
+  falla = false;
+  for (const entrada of ["", "   ", "1.5", "0", "-2", "NaN", "9007199254740992"]) {
+    const intento = guardarMeta(storage, estado, "2026-10-19", entrada);
+    assert.equal(intento.ok, false, entrada);
+  }
+  estado = guardarMeta(storage, estado, "2026-10-19", "40").estado;
+  falla = true;
+  const borrador = guardarMeta(storage, estado, "2026-10-19", "55");
+  assert.equal(borrador.ok, false);
+  assert.equal(borrador.estado.metas["2026-10-19"], 40);
+  assert.equal(borrador.borrador, "55");
+  const borrado = eliminarMeta(storage, estado, "2026-10-19");
+  assert.equal(borrado.ok, false);
+  assert.equal(borrado.estado.metas["2026-10-19"], 40);
+  for (const texto of ["{", "{}", '[{"semana":"2026-10-20","minutos":2}]']) {
+    datos.set(CLAVE_METAS, texto);
+    assert.equal(leerMetas(storage).disponible, false);
+  }
+  datos.set(CLAVE_METAS, '[{"semana":"2026-10-19","minutos":2},{"semana":"2026-10-19","minutos":3},{"semana":"2026-10-26","minutos":10}]');
+  const duplicadas = leerMetas(storage);
+  assert.equal(duplicadas.disponible, true);
+  assert.equal(duplicadas.errores["2026-10-19"], "duplicada");
+  assert.equal(duplicadas.metas["2026-10-26"], 10);
+});
+
+test("T06: navegacion semanal presenta periodo, progreso accesible y gestiona meta", () => {
+  const entorno = crearEntorno({ texto: JSON.stringify([sesion("2026-10-20", 30)]) });
+  assert.match(html, /id="objetivo-semana"/);
+  assert.match(html, /id="objetivo-anterior"/);
+  assert.match(html, /id="objetivo-siguiente"/);
+  assert.match(entorno.obtener("objetivo-periodo").textContent, /19 de octubre.*25 de octubre.*actual/);
+  assert.match(entorno.obtener("objetivo-progreso").textContent, /^30 min estudiados/);
+  assert.equal(entorno.obtener("objetivo-eliminar").hidden, true);
+  entorno.obtener("objetivo-meta").value = "60";
+  entorno.obtener("objetivo-formulario").emitir("submit");
+  assert.match(entorno.obtener("objetivo-error").textContent, /semana.*guardada/i);
+  assert.match(entorno.obtener("objetivo-progreso").textContent, /30 min.*60 min.*pendiente.*30 min/i);
+  assert.equal(entorno.obtener("objetivo-barra").getAttribute("aria-valuenow"), "50");
+  assert.equal(entorno.obtener("objetivo-eliminar").hidden, false);
+  entorno.obtener("objetivo-siguiente").emitir("click");
+  assert.match(entorno.obtener("objetivo-periodo").textContent, /26 de octubre.*1 de noviembre.*futura/);
+  entorno.obtener("objetivo-anterior").emitir("click");
+  assert.match(entorno.obtener("objetivo-periodo").textContent, /19 de octubre.*25 de octubre.*actual/);
+});
+
+test("T07: guardar sesión actualiza total y comparación sin recargar", () => {
+  const entorno = crearEntorno();
+  entorno.obtener("objetivo-meta").value = "60";
+  entorno.obtener("objetivo-formulario").emitir("submit");
+  entorno.guardar("2026-10-20", 25, "Nuevo");
+  assert.match(entorno.obtener("objetivo-progreso").textContent, /25 min estudiados.*60 min.*faltan 35 min/);
+});
+
+test("T07: reloj y visibilidad actualizan calendario sin cambiar semana seleccionada", () => {
+  const entorno = crearEntorno({ texto: JSON.stringify([sesion("2026-10-20", 20)]) });
+  entorno.obtener("objetivo-meta").value = "50";
+  entorno.obtener("objetivo-formulario").emitir("submit");
+  entorno.avanzar(new Date(2026, 9, 21, 12));
+  entorno.documento.hidden = true;
+  entorno.intervalos[0].manejar();
+  entorno.documento.hidden = false;
+  entorno.emitir("visibilitychange");
+  assert.match(entorno.obtener("objetivo-progreso").textContent, /20 min estudiados/);
+  entorno.obtener("objetivo-anterior").emitir("click");
+  assert.match(entorno.obtener("objetivo-periodo").textContent, /12 de octubre.*18 de octubre.*pasada/);
+  entorno.avanzar(new Date(2026, 10, 3, 12));
+  entorno.intervalos[0].manejar();
+  assert.match(entorno.obtener("objetivo-periodo").textContent, /12 de octubre.*18 de octubre.*pasada/);
+  entorno.obtener("objetivo-siguiente").emitir("click");
+  assert.match(entorno.obtener("objetivo-periodo").textContent, /19 de octubre.*25 de octubre.*pasada/);
+});
+
+test("T07: sesiones ilegibles ocultan todo el progreso, no la gestión de metas", () => {
+  const entorno = crearEntorno({ falloLectura: true });
+  assert.match(entorno.obtener("objetivo-progreso").textContent, /no se puede calcular/i);
+  assert.equal(entorno.obtener("objetivo-barra").hidden, true);
+  assert.equal(entorno.obtener("objetivo-formulario").hidden, false);
+});
+
+test("T08: cambio externo de otra semana refresca metas y conserva el borrador", () => {
+  const datos = new Map();
+  const uno = crearEntorno({ datos });
+  const otro = crearEntorno({ datos });
+  uno.obtener("objetivo-meta").value = "37";
+  uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-siguiente").emitir("click");
+  otro.obtener("objetivo-meta").value = "90";
+  otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  assert.equal(uno.obtener("objetivo-meta").value, "37");
+  uno.obtener("objetivo-siguiente").emitir("click");
+  assert.match(uno.obtener("objetivo-progreso").textContent, /90 min/);
+  assert.equal(uno.obtener("objetivo-meta").value, "37");
+  assert.doesNotMatch(uno.obtener("objetivo-error").textContent, /conflicto/i);
+});
+
+test("T08: cambio externo repetido de semana editada conserva draft y anuncia última instantánea", () => {
+  const datos = new Map();
+  const uno = crearEntorno({ datos });
+  const otro = crearEntorno({ datos });
+  uno.obtener("objetivo-meta").value = "37";
+  uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-meta").value = "80";
+  otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  assert.equal(uno.obtener("objetivo-meta").value, "37");
+  assert.match(uno.obtener("objetivo-error").textContent, /conflicto.*semana.*80 min/i);
+  otro.obtener("objetivo-eliminar").emitir("click");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  assert.equal(uno.obtener("objetivo-meta").value, "37");
+  assert.match(uno.obtener("objetivo-error").textContent, /conflicto.*semana.*eliminad/i);
+});
+
+test("T09: cancelar adopta última instantánea externa sin escribir", () => {
+  const datos = new Map(); const uno = crearEntorno({ datos }); const otro = crearEntorno({ datos });
+  uno.obtener("objetivo-meta").value = "37"; uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-meta").value = "80"; otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  assert.ok(uno.obtener("objetivo-cancelar"), "hay acción accesible de cancelar");
+  const escrituras = uno.escrituras(); uno.obtener("objetivo-cancelar").emitir("click");
+  assert.equal(uno.escrituras(), escrituras); assert.equal(uno.obtener("objetivo-meta").value, "80");
+  assert.equal(uno.obtener("objetivo-conflicto").hidden, true);
+});
+
+test("T09: confirmar relee, solo acepta snapshot vigente, y conflicto repetido exige confirmación nueva", () => {
+  const datos = new Map(); const uno = crearEntorno({ datos }); const otro = crearEntorno({ datos });
+  uno.obtener("objetivo-meta").value = "37"; uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-meta").value = "80"; otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  const confirmar = uno.obtener("objetivo-confirmar"); assert.ok(confirmar);
+  confirmar.emitir("click"); assert.equal(JSON.parse(datos.get("diario-de-estudio-metas-semanales"))[0].minutos, 37);
+  uno.obtener("objetivo-meta").value = "45"; uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-meta").value = "90"; otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  uno.obtener("objetivo-confirmar").emitir("click");
+  assert.equal(JSON.parse(datos.get("diario-de-estudio-metas-semanales"))[0].minutos, 45);
+});
+
+test("T09: cambio concurrente o lectura fallida bloquea persistencia y conserva borrador", () => {
+  const datos = new Map(); const uno = crearEntorno({ datos }); const otro = crearEntorno({ datos });
+  uno.obtener("objetivo-meta").value = "37"; uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-meta").value = "80"; otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  otro.obtener("objetivo-meta").value = "90"; otro.obtener("objetivo-formulario").emitir("submit");
+  const masNuevo = datos.get("diario-de-estudio-metas-semanales");
+  uno.obtener("objetivo-confirmar").emitir("click");
+  assert.equal(datos.get("diario-de-estudio-metas-semanales"), masNuevo);
+  assert.equal(uno.obtener("objetivo-meta").value, "37");
+  assert.match(uno.obtener("objetivo-error").textContent, /cambió.*confirm/i);
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: masNuevo });
+  uno.obtener("objetivo-confirmar").emitir("click");
+  assert.equal(JSON.parse(datos.get("diario-de-estudio-metas-semanales"))[0].minutos, 37);
+});
+
+test("T09: fallo al releer bloquea confirmación y anuncia causa preservando borrador", () => {
+  const datos = new Map(); const uno = crearEntorno({ datos }); const otro = crearEntorno({ datos });
+  uno.obtener("objetivo-meta").value = "37"; uno.obtener("objetivo-meta").emitir("input");
+  otro.obtener("objetivo-meta").value = "80"; otro.obtener("objetivo-formulario").emitir("submit");
+  uno.storage({ key: "diario-de-estudio-metas-semanales", newValue: datos.get("diario-de-estudio-metas-semanales") });
+  const anterior = datos.get("diario-de-estudio-metas-semanales"); uno.falloLectura(true);
+  uno.obtener("objetivo-confirmar").emitir("click");
+  assert.equal(datos.get("diario-de-estudio-metas-semanales"), anterior);
+  assert.equal(uno.obtener("objetivo-meta").value, "37");
+  assert.match(uno.obtener("objetivo-error").textContent, /semana.*leer.*acceso/i);
+});
 
 // Sustituto intencionalmente pequeño: no comprueba geometría ni accesibilidad real.
-function crearEntorno({ texto = null, falloLectura = false, falloEscritura = false } = {}) {
+function crearEntorno({ texto = null, falloLectura = false, falloEscritura = false, datos: compartidos = null } = {}) {
   const elementos = new Map();
   const eventosDocumento = new Map();
   let reloj = new Date(2026, 9, 20, 12).getTime();
@@ -20,7 +228,9 @@ function crearEntorno({ texto = null, falloLectura = false, falloEscritura = fal
   const observacionesGuardado = [];
   const esperas = new Map();
   let siguienteEspera = 0;
-  const datos = new Map(texto === null ? [] : [[clave, texto]]);
+  const datos = compartidos || new Map(texto === null ? [] : [[clave, texto]]);
+  if (texto !== null && !datos.has(clave)) datos.set(clave, texto);
+  const eventosVentana = new Map();
   let documento;
 
   class Elemento {
@@ -107,6 +317,7 @@ function crearEntorno({ texto = null, falloLectura = false, falloEscritura = fal
   if (elementos.has("mapa-consulta")) elementos.get("mapa-consulta").append(elementos.get("mapa-consulta-texto"), elementos.get("mapa-cerrar"));
   const contexto = {
     document: documento,
+    addEventListener: (tipo, manejar) => eventosVentana.set(tipo, manejar),
     Date: class extends Date {
       constructor(...argumentos) { super(...(argumentos.length ? argumentos : [reloj])); }
       static now() { return reloj; }
@@ -129,9 +340,11 @@ function crearEntorno({ texto = null, falloLectura = false, falloEscritura = fal
   const obtener = id => elementos.get(id);
   return {
     obtener, documento, datos, intervalos, observacionesGuardado,
+    storage: evento => eventosVentana.get("storage")?.(evento),
     terminarEsperas() { const pendientes = [...esperas.values()]; esperas.clear(); pendientes.forEach(manejar => manejar()); },
     escrituras: () => escrituras,
     falloEscritura: valor => { falloEscritura = valor; },
+    falloLectura: valor => { falloLectura = valor; },
     avanzar(fecha, zona = desplazamientoZona) { reloj = fecha.getTime(); desplazamientoZona = zona; },
     emitir: (tipo, propiedades = {}) => eventosDocumento.get(tipo)?.({ preventDefault() {}, ...propiedades }),
     guardar(fecha = "2026-10-20", minutos = 25, tema = "Nuevo") {

@@ -41,6 +41,27 @@
     </div>
     </div>
 
+    <section class="objetivo" id="objetivo-semana" aria-labelledby="objetivo-titulo">
+      <h2 id="objetivo-titulo">Objetivo semanal</h2>
+      <div class="objetivo-navegacion">
+        <button id="objetivo-anterior" type="button" aria-label="Consultar semana anterior">Semana anterior</button>
+        <p id="objetivo-periodo" aria-live="polite"></p>
+        <button id="objetivo-siguiente" type="button" aria-label="Consultar semana siguiente">Semana siguiente</button>
+      </div>
+      <p id="objetivo-error" role="status" hidden></p>
+      <div id="objetivo-conflicto" hidden>
+        <button id="objetivo-confirmar" type="button">Confirmar mi objetivo</button>
+        <button id="objetivo-cancelar" type="button">Usar objetivo externo</button>
+      </div>
+      <p id="objetivo-progreso"></p>
+      <div id="objetivo-barra" class="objetivo-barra" role="progressbar" aria-label="Progreso del objetivo semanal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span></span></div>
+      <form id="objetivo-formulario">
+        <div class="campo"><label for="objetivo-meta">Meta de minutos para esta semana</label><input id="objetivo-meta" type="number" min="1" step="1" inputmode="numeric"></div>
+        <button id="objetivo-guardar" type="submit">Guardar objetivo</button>
+        <button id="objetivo-eliminar" type="button" hidden>Eliminar objetivo</button>
+      </form>
+    </section>
+
     <section class="mapa" aria-labelledby="titulo-mapa">
       <h2 id="titulo-mapa" tabindex="-1">Tu estudio, día a día</h2>
       <p id="mapa-error" role="status" hidden></p>

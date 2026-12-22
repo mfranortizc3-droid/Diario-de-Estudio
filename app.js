@@ -1,4 +1,5 @@
 const CLAVE_SESIONES = "diario-de-estudio-sesiones";
+const CLAVE_METAS = "diario-de-estudio-metas-semanales";
 
 // Construimos la fecha con valores locales, sin convertirla a UTC.
 function fechaLocal(fecha = new Date()) {
@@ -13,6 +14,112 @@ function convertirFecha(texto) {
   const fecha = new Date(2000, 0, 1, 12);
   fecha.setFullYear(anio, mes - 1, dia);
   return fecha;
+}
+
+function obtenerLunesSemana(hoy) {
+  const lunes = new Date(hoy);
+  lunes.setHours(12, 0, 0, 0);
+  lunes.setDate(lunes.getDate() - (lunes.getDay() + 6) % 7);
+  return lunes;
+}
+
+function esClaveLunes(fecha) {
+  return typeof fecha === "string" && /^\d{4}-\d{2}-\d{2}$/.test(fecha)
+    && fechaLocal(convertirFecha(fecha)) === fecha && convertirFecha(fecha).getDay() === 1;
+}
+
+function desplazarSemana(lunes, cantidad) {
+  if (!esClaveLunes(lunes) || !Number.isInteger(cantidad)) return null;
+  const fecha = convertirFecha(lunes);
+  fecha.setDate(fecha.getDate() + cantidad * 7);
+  return fechaLocal(fecha);
+}
+
+function obtenerPeriodoObjetivo(lunes, hoy) {
+  if (!esClaveLunes(lunes)) return null;
+  const inicio = convertirFecha(lunes);
+  const fin = new Date(inicio);
+  fin.setDate(fin.getDate() + 6);
+  const fechaHoy = fechaLocal(hoy);
+  const estado = fechaHoy < lunes ? "futura" : fechaHoy > fechaLocal(fin) ? "pasada" : "actual";
+  return { lunes, domingo: fechaLocal(fin), estado };
+}
+
+function validarMetaMinutos(minutos) {
+  return Number.isSafeInteger(minutos) && minutos > 0;
+}
+
+function validarMetas(registros) {
+  if (!Array.isArray(registros)) return { disponible: false, error: "estructura" };
+
+  const vistos = new Set();
+  const duplicadas = new Set();
+  for (const registro of registros) {
+    if (!registro || typeof registro !== "object" || Array.isArray(registro)
+      || !esClaveLunes(registro.semana)) {
+      return { disponible: false, error: "estructura" };
+    }
+    if (vistos.has(registro.semana)) duplicadas.add(registro.semana);
+    vistos.add(registro.semana);
+  }
+
+  const metas = {};
+  const errores = {};
+  for (const registro of registros) {
+    const semana = registro.semana;
+    if (duplicadas.has(semana)) {
+      errores[semana] = "duplicada";
+    } else if (!validarMetaMinutos(registro.minutos)) {
+      errores[semana] = "valor-invalido";
+    } else {
+      metas[semana] = registro.minutos;
+    }
+  }
+  return { disponible: true, metas, errores };
+}
+
+function leerMetas(almacenamiento) {
+  let texto;
+  try {
+    texto = almacenamiento.getItem(CLAVE_METAS);
+  } catch {
+    return { disponible: false, error: "acceso" };
+  }
+  try {
+    const registros = texto === null ? [] : JSON.parse(texto);
+    return validarMetas(registros);
+  } catch {
+    return { disponible: false, error: "estructura" };
+  }
+}
+
+function persistirMetas(almacenamiento, estado, nuevasMetas, borrador = null) {
+  const registros = Object.entries(nuevasMetas).map(([semana, minutos]) => ({ semana, minutos }));
+  try {
+    almacenamiento.setItem(CLAVE_METAS, JSON.stringify(registros));
+    return { ok: true, estado: { disponible: true, metas: nuevasMetas, errores: {} } };
+  } catch {
+    return { ok: false, estado, borrador, error: "escritura" };
+  }
+}
+
+function guardarMeta(almacenamiento, estado, semana, entrada) {
+  const texto = String(entrada).trim();
+  const minutos = /^\d+$/.test(texto) ? Number(texto) : NaN;
+  if (!estado?.disponible || Object.keys(estado.errores || {}).length
+    || !esClaveLunes(semana) || !validarMetaMinutos(minutos)) {
+    return { ok: false, estado, borrador: entrada, error: "valor-invalido" };
+  }
+  return persistirMetas(almacenamiento, estado, { ...estado.metas, [semana]: minutos }, entrada);
+}
+
+function eliminarMeta(almacenamiento, estado, semana) {
+  if (!estado?.disponible || Object.keys(estado.errores || {}).length || !esClaveLunes(semana)) {
+    return { ok: false, estado, error: "lectura" };
+  }
+  const metas = { ...estado.metas };
+  delete metas[semana];
+  return persistirMetas(almacenamiento, estado, metas);
 }
 
 function sesionValida(sesion) {
@@ -148,6 +255,50 @@ function sumarMinutosExactos(valores) {
   return { total };
 }
 
+function formatearDecimalCompleto(total) {
+  return `${textoDecimal(total).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "").replace(".", ",")} min`;
+}
+
+function calcularMinutosObjetivo(sesiones, lunes, hoy) {
+  if (!esClaveLunes(lunes) || !(hoy instanceof Date) || !Number.isFinite(hoy.getTime())
+    || !validarSesionesMapa(sesiones)) return { error: "interpretacion" };
+  const periodo = obtenerPeriodoObjetivo(lunes, hoy);
+  const limite = periodo.estado === "actual" ? fechaLocal(hoy) : periodo.domingo;
+  const valores = sesiones.filter(sesion => sesion.fecha >= lunes && sesion.fecha <= limite)
+    .map(sesion => sesion.minutos);
+  const resultado = sumarMinutosExactos(valores);
+  if (resultado.error) return resultado;
+  return { total: resultado.total, texto: formatearDecimalCompleto(resultado.total) };
+}
+
+function compararObjetivo(resultado, meta) {
+  if (!resultado || resultado.error || !resultado.total || !validarMetaMinutos(meta)) {
+    return { disponible: false };
+  }
+  const total = resultado.total;
+  const metaExacta = descomponerMinutos(meta);
+  const escala = Math.max(total.escala, metaExacta.escala);
+  const totalCoef = total.coeficiente * 10n ** BigInt(escala - total.escala);
+  const metaCoef = metaExacta.coeficiente * 10n ** BigInt(escala - metaExacta.escala);
+  const falta = totalCoef < metaCoef ? metaCoef - totalCoef : 0n;
+  let faltaCoef = falta;
+  let faltaEscala = escala;
+  while (faltaEscala > 0 && faltaCoef % 10n === 0n) {
+    faltaCoef /= 10n;
+    faltaEscala -= 1;
+  }
+  const diferencia = { coeficiente: faltaCoef, escala: faltaEscala };
+  const porcentaje = Number(textoDecimal(total)) / meta * 100;
+  return {
+    disponible: true,
+    total: formatearDecimalCompleto(total),
+    meta: `${meta} min`,
+    estado: totalCoef < metaCoef ? "pendiente" : "alcanzada",
+    diferencia: formatearDecimalCompleto(diferencia),
+    porcentaje: Math.min(100, porcentaje)
+  };
+}
+
 function obtenerNivelMapa(total) {
   if (total.coeficiente === 0n) return 0;
   const unidad = 10n ** BigInt(total.escala);
@@ -264,6 +415,159 @@ function iniciarAplicacion() {
   let cierreCursor;
   let ultimaFecha = "";
   let ultimaZona = "";
+  const objetivoAnterior = document.querySelector("#objetivo-anterior");
+  const objetivoSiguiente = document.querySelector("#objetivo-siguiente");
+  const objetivoPeriodo = document.querySelector("#objetivo-periodo");
+  const objetivoProgreso = document.querySelector("#objetivo-progreso");
+  const objetivoBarra = document.querySelector("#objetivo-barra");
+  const objetivoFormulario = document.querySelector("#objetivo-formulario");
+  const objetivoMeta = document.querySelector("#objetivo-meta");
+  const objetivoEliminar = document.querySelector("#objetivo-eliminar");
+  const objetivoEstado = document.querySelector("#objetivo-error");
+  const objetivoConflicto = document.querySelector("#objetivo-conflicto");
+  const objetivoConfirmar = document.querySelector("#objetivo-confirmar");
+  const objetivoCancelar = document.querySelector("#objetivo-cancelar");
+  let estadoMetas = leerMetas(localStorage);
+  let semanaSeleccionada = fechaLocal(obtenerLunesSemana(new Date()));
+  let borradorMetaActivo = false;
+  let conflictoMetaExterno = null;
+
+  function instantaneaSemana(estado, semana) {
+    return estado.disponible
+      ? { disponible: true, valor: estado.metas[semana], error: estado.errores[semana] }
+      : { disponible: false, error: estado.error || "estructura" };
+  }
+  function mismasInstantaneas(a, b) {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function mostrarObjetivo() {
+    const hoy = new Date();
+    const periodo = obtenerPeriodoObjetivo(semanaSeleccionada, hoy);
+    const meta = estadoMetas.disponible ? estadoMetas.metas[semanaSeleccionada] : undefined;
+    const calculo = carga.error ? { error: carga.error } : calcularMinutosObjetivo(sesiones, semanaSeleccionada, hoy);
+    objetivoPeriodo.textContent = `Del ${fechaCompleta(periodo.lunes)} al ${fechaCompleta(periodo.domingo)} · semana ${periodo.estado}`;
+    objetivoEliminar.hidden = !meta;
+    objetivoConflicto.hidden = !conflictoMetaExterno || conflictoMetaExterno.semana !== semanaSeleccionada;
+    if (!borradorMetaActivo) objetivoMeta.value = meta ? String(meta) : "";
+    if (conflictoMetaExterno && !conflictoMetaExterno.instantanea.disponible) {
+      objetivoEstado.textContent = `Conflicto en la semana del ${fechaCompleta(periodo.lunes)}: no se pudo leer el almacenamiento (${conflictoMetaExterno.instantanea.error}). Se conserva el borrador.`;
+      objetivoEstado.hidden = false;
+    } else if (!estadoMetas.disponible) {
+      objetivoEstado.textContent = "Los objetivos no están disponibles porque los datos guardados no se pueden interpretar.";
+      objetivoEstado.hidden = false;
+    } else if (estadoMetas.errores[semanaSeleccionada]) {
+      const causa = estadoMetas.errores[semanaSeleccionada] === "duplicada" ? "hay registros duplicados" : "el valor no es válido";
+      objetivoEstado.textContent = `El objetivo de la semana del ${fechaCompleta(periodo.lunes)} no está disponible: ${causa}.`;
+      objetivoEstado.hidden = false;
+    } else if (!conflictoMetaExterno) { objetivoEstado.hidden = true; }
+    if (calculo.error) {
+      objetivoProgreso.textContent = "No se puede calcular el progreso con los datos de sesiones disponibles.";
+      objetivoBarra.hidden = true;
+    } else if (meta) {
+      const comparacion = compararObjetivo(calculo, meta);
+      objetivoProgreso.textContent = `${comparacion.total} estudiados; objetivo ${comparacion.meta}; ${comparacion.estado}${comparacion.estado === "pendiente" ? `, faltan ${comparacion.diferencia}` : "."}`;
+      objetivoBarra.hidden = false;
+      objetivoBarra.style?.setProperty("--avance", `${comparacion.porcentaje}%`);
+      objetivoBarra.setAttribute("aria-valuenow", String(comparacion.porcentaje));
+      objetivoBarra.setAttribute("aria-valuetext", objetivoProgreso.textContent);
+    } else {
+      objetivoProgreso.textContent = `${calculo.texto} estudiados. Aún no hay un objetivo para esta semana.`;
+      objetivoBarra.hidden = true;
+    }
+  }
+
+  objetivoAnterior.addEventListener("click", () => { comprobarCalendario(); semanaSeleccionada = desplazarSemana(semanaSeleccionada, -1); mostrarObjetivo(); });
+  objetivoSiguiente.addEventListener("click", () => { comprobarCalendario(); semanaSeleccionada = desplazarSemana(semanaSeleccionada, 1); mostrarObjetivo(); });
+  objetivoMeta.addEventListener("input", () => { borradorMetaActivo = true; });
+  objetivoFormulario.addEventListener("submit", evento => {
+    evento.preventDefault();
+    comprobarCalendario();
+    const resultado = guardarMeta(localStorage, estadoMetas, semanaSeleccionada, objetivoMeta.value);
+    const periodo = obtenerPeriodoObjetivo(semanaSeleccionada, new Date());
+    if (resultado.ok) {
+      estadoMetas = resultado.estado;
+      borradorMetaActivo = false;
+      conflictoMetaExterno = null;
+      objetivoEstado.textContent = `Meta de la semana del ${fechaCompleta(periodo.lunes)} guardada.`;
+    } else {
+      objetivoEstado.textContent = `No se pudo guardar la meta de la semana del ${fechaCompleta(periodo.lunes)}: ${resultado.error === "escritura" ? "falló el almacenamiento" : "revisa el número de minutos"}.`;
+    }
+    objetivoEstado.hidden = false;
+    mostrarObjetivo();
+    objetivoEstado.hidden = false;
+  });
+  objetivoEliminar.addEventListener("click", () => {
+    comprobarCalendario();
+    const resultado = eliminarMeta(localStorage, estadoMetas, semanaSeleccionada);
+    if (resultado.ok) {
+      estadoMetas = resultado.estado;
+      objetivoEstado.textContent = `Meta de la semana del ${fechaCompleta(semanaSeleccionada)} eliminada.`;
+    } else objetivoEstado.textContent = "No se pudo eliminar la meta porque los datos no están disponibles.";
+    objetivoEstado.hidden = false;
+    mostrarObjetivo();
+    objetivoEstado.hidden = false;
+  });
+
+  objetivoCancelar.addEventListener("click", () => {
+    if (!conflictoMetaExterno) return;
+    borradorMetaActivo = false;
+    conflictoMetaExterno = null;
+    objetivoEstado.hidden = true;
+    mostrarObjetivo();
+  });
+  objetivoConfirmar.addEventListener("click", () => {
+    const conflicto = conflictoMetaExterno;
+    if (!conflicto || conflicto.semana !== semanaSeleccionada) return;
+    let releido;
+    try { releido = leerMetas(localStorage); }
+    catch { releido = { disponible: false, error: "acceso" }; }
+    const actual = instantaneaSemana(releido, conflicto.semana);
+    const periodo = obtenerPeriodoObjetivo(conflicto.semana, new Date());
+    if (!releido.disponible || !mismasInstantaneas(actual, conflicto.instantanea)) {
+      estadoMetas = releido;
+      conflictoMetaExterno = { semana: conflicto.semana, instantanea: actual };
+      objetivoEstado.textContent = !releido.disponible
+        ? `No se pudo confirmar el objetivo de la semana del ${fechaCompleta(periodo.lunes)}: no se puede leer el almacenamiento (${releido.error}). Se conserva el borrador.`
+        : `El objetivo de la semana del ${fechaCompleta(periodo.lunes)} cambió desde el aviso. Revisa el conflicto y confirma de nuevo.`;
+      objetivoEstado.hidden = false;
+      mostrarObjetivo(); objetivoEstado.hidden = false;
+      return;
+    }
+    if (Object.keys(releido.errores || {}).length) {
+      objetivoEstado.textContent = `No se puede confirmar el objetivo de la semana del ${fechaCompleta(periodo.lunes)}: hay datos inválidos. Se conserva el borrador.`;
+      objetivoEstado.hidden = false; return;
+    }
+    const resultado = guardarMeta(localStorage, releido, conflicto.semana, objetivoMeta.value);
+    if (!resultado.ok) {
+      objetivoEstado.textContent = `No se pudo confirmar el objetivo de la semana del ${fechaCompleta(periodo.lunes)}: falló el almacenamiento. Se conserva el borrador.`;
+      objetivoEstado.hidden = false; return;
+    }
+    estadoMetas = resultado.estado; borradorMetaActivo = false; conflictoMetaExterno = null;
+    objetivoEstado.textContent = `Meta de la semana del ${fechaCompleta(periodo.lunes)} guardada.`;
+    mostrarObjetivo(); objetivoEstado.hidden = false;
+  });
+
+  addEventListener("storage", evento => {
+    if (evento.key !== CLAVE_METAS && evento.key !== null) return;
+    const nuevoEstado = evento.key === null
+      ? { disponible: true, metas: {}, errores: {} }
+      : leerMetas({ getItem: () => evento.newValue });
+    const anterior = estadoMetas.disponible ? estadoMetas.metas[semanaSeleccionada] : undefined;
+    const siguiente = nuevoEstado.disponible ? nuevoEstado.metas[semanaSeleccionada] : undefined;
+    const semanaEditadaCambia = anterior !== siguiente
+      || JSON.stringify(estadoMetas.errores?.[semanaSeleccionada]) !== JSON.stringify(nuevoEstado.errores?.[semanaSeleccionada]);
+    estadoMetas = nuevoEstado;
+    if (borradorMetaActivo && semanaEditadaCambia) {
+      conflictoMetaExterno = { semana: semanaSeleccionada, instantanea: instantaneaSemana(nuevoEstado, semanaSeleccionada) };
+      const periodo = obtenerPeriodoObjetivo(semanaSeleccionada, new Date());
+      objetivoEstado.textContent = `Conflicto en la semana del ${fechaCompleta(periodo.lunes)}: cambio externo recibido, meta ${siguiente === undefined ? "eliminada" : `${siguiente} min`}.`;
+      objetivoEstado.hidden = false;
+    } else if (!borradorMetaActivo) {
+      conflictoMetaExterno = null;
+    }
+    mostrarObjetivo();
+  });
 
   function avisoError(tipo) {
     if (tipo === "acceso") return "No se puede mostrar el mapa porque falla el acceso a tus sesiones. Revisa el acceso a los datos guardados y vuelve a abrir el diario.";
@@ -327,7 +631,8 @@ function iniciarAplicacion() {
         botonesMapa.set(dia.fecha, boton);
       }
       boton.className = `mapa-dia ${dia.futuro ? "mapa-futuro" : `nivel-${dia.nivel}`}${dia.esHoy ? " mapa-hoy" : ""}`;
-      boton.textContent = String(convertirFecha(dia.fecha).getDate());
+      // La fecha completa sigue disponible en el nombre accesible; el color reduce el ruido visual.
+      boton.textContent = "";
       boton.setAttribute("aria-label", obtenerConsultaDia(dia));
       if (dia.esHoy) boton.setAttribute("aria-current", "date");
       else boton.removeAttribute("aria-current");
@@ -348,6 +653,7 @@ function iniciarAplicacion() {
     ultimaZona = `${hoy.getTimezoneOffset()}:${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
     mostrarRachas(hoy);
     mostrarMapa(hoy);
+    mostrarObjetivo();
   }
 
   function comprobarCalendario() {
@@ -574,6 +880,16 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     fechaLocal,
     convertirFecha,
+    obtenerLunesSemana,
+    desplazarSemana,
+    obtenerPeriodoObjetivo,
+    esClaveLunes,
+    validarMetaMinutos,
+    validarMetas,
+    leerMetas,
+    guardarMeta,
+    eliminarMeta,
+    CLAVE_METAS,
     sesionValida,
     calcularRacha,
     calcularMejorRacha,
@@ -584,6 +900,9 @@ if (typeof module !== "undefined" && module.exports) {
     validarSesionesMapa,
     descomponerMinutos,
     sumarMinutosExactos,
+    calcularMinutosObjetivo,
+    compararObjetivo,
+    formatearDecimalCompleto,
     obtenerNivelMapa,
     formatearMinutosMapa,
     agruparMinutosPorFecha,
